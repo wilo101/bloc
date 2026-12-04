@@ -10,11 +10,10 @@ This guide is for Flutter developers who manage state with
 [`package:flutter_redux`](https://pub.dev/packages/flutter_redux) and want to
 move some or all of an app to `package:bloc` and `package:flutter_bloc`.
 
-Both libraries are built on the same ideas: state is immutable, the UI renders
-state, and state only changes in response to something that happened. The main
-difference is how that state is organized. Redux keeps the whole app in a single
-store. Bloc splits state across many small, focused components, usually one per
-feature.
+Both approaches work best with immutable state: the UI renders the current
+state, and an action or event produces the next state. A typical Redux app keeps
+app-wide state in one store. With Bloc, you can give each feature its own bloc
+or cubit and migrate one feature at a time.
 
 ## Concepts at a Glance
 
@@ -154,7 +153,8 @@ class CounterCubit extends Cubit<int> {
 
 In Redux, async work usually lives in middleware. With
 [`redux_thunk`](https://pub.dev/packages/redux_thunk), a thunk is a function
-that dispatches several actions over time.
+that dispatches several actions over time. Register `thunkMiddleware` in the
+store's `middleware` list before dispatching a thunk.
 
 ### Redux
 
@@ -176,16 +176,19 @@ ThunkAction<AppState> fetchTodos(TodoRepository repository) {
 
 An event handler can be `async` and can call `emit` as many times as it needs
 to. There is no middleware to configure. Pass the repository into the bloc
-through its constructor.
+through its constructor. This example uses `restartable()` from
+[`package:bloc_concurrency`](https://pub.dev/packages/bloc_concurrency) because
+only the latest load should update the state. The complete example below
+includes all imports and model definitions.
 
 ```dart
 enum TodosStatus { initial, loading, success, failure }
 
 class TodosState {
-  const TodosState({
+  TodosState({
     this.status = TodosStatus.initial,
-    this.todos = const [],
-  });
+    List<Todo> todos = const [],
+  }) : todos = List<Todo>.unmodifiable(todos);
 
   final TodosStatus status;
   final List<Todo> todos;
@@ -205,8 +208,8 @@ final class TodosRequested extends TodosEvent {}
 class TodosBloc extends Bloc<TodosEvent, TodosState> {
   TodosBloc({required TodoRepository repository})
     : _repository = repository,
-      super(const TodosState()) {
-    on<TodosRequested>(_onRequested);
+      super(TodosState()) {
+    on<TodosRequested>(_onRequested, transformer: restartable());
   }
 
   final TodoRepository _repository;
@@ -218,8 +221,10 @@ class TodosBloc extends Bloc<TodosEvent, TodosState> {
     emit(state.copyWith(status: TodosStatus.loading));
     try {
       final todos = await _repository.fetchTodos();
+      if (emit.isDone) return;
       emit(state.copyWith(status: TodosStatus.success, todos: todos));
     } catch (_) {
+      if (emit.isDone) return;
       emit(state.copyWith(status: TodosStatus.failure));
     }
   }
@@ -229,14 +234,15 @@ class TodosBloc extends Bloc<TodosEvent, TodosState> {
 See [Modeling State](/modeling-state/) for other ways to represent loading,
 success and failure.
 
-By default, a bloc handles events of the same type concurrently. If you relied
-on a middleware to drop, debounce or queue actions, use an event transformer
-from [`package:bloc_concurrency`](https://pub.dev/packages/bloc_concurrency)
-such as `restartable()` or `sequential()`.
+By default, event handlers can run concurrently, so a slow, older request could
+overwrite a newer result. `restartable()` replaces the previous handler for the
+same event type; it does not cancel an already pending network request.
+`emit.isDone` prevents the old handler from emitting after it resumes. If every
+request must run in order, use `sequential()` instead.
 
-```dart
-on<TodosRequested>(_onRequested, transformer: restartable());
-```
+A `final` list field prevents reassignment, not mutation. `List.unmodifiable`
+takes an immutable snapshot of the list. Keep the individual `Todo` objects
+immutable as well.
 
 ## Splitting a Single Store into Blocs
 
@@ -254,28 +260,35 @@ class AppState {
 ```
 
 ```dart
-// Bloc: no AppState. Each feature has its own bloc or cubit.
-MultiBlocProvider(
-  providers: [
-    BlocProvider(create: (context) => TodosBloc(
-      repository: context.read<TodoRepository>(),
-    )),
-    BlocProvider(create: (_) => SettingsCubit()),
-  ],
-  child: const App(),
-);
+Widget buildApp(TodoRepository repository) {
+  return RepositoryProvider<TodoRepository>.value(
+    value: repository,
+    child: MultiBlocProvider(
+      providers: [
+        BlocProvider(
+          create: (context) => TodosBloc(
+            repository: context.read<TodoRepository>(),
+          ),
+        ),
+        BlocProvider(create: (_) => SettingsCubit()),
+      ],
+      child: const App(),
+    ),
+  );
+}
 ```
 
-If two features need the same data, move that data into a repository and let
-both blocs use it. See [Architecture](/architecture/) for how the layers fit
-together.
+Provide the repository above the blocs that read it. The function above takes an
+existing repository, so it uses `RepositoryProvider.value`. If two features need
+the same data, both blocs can read the shared repository. See
+[Architecture](/architecture/) for how the layers fit together.
 
 ## Selecting Part of the State
 
-A `StoreConnector` rebuilds when its converted value changes, and you can pass
-`distinct: true` to skip rebuilds when the view model is equal. The Bloc
-equivalent is `BlocSelector`, which rebuilds only when the selected value
-changes.
+By default, a `StoreConnector` reacts to store updates even when the converted
+value is equal. Pass `distinct: true` and use a view model with value equality
+to skip those updates. Use `BlocSelector` to skip rebuilds caused by bloc state
+changes when the selected immutable value stays equal.
 
 ```dart
 BlocSelector<TodosBloc, TodosState, int>(
@@ -294,9 +307,21 @@ class AppBlocObserver extends BlocObserver {
   const AppBlocObserver();
 
   @override
+  void onEvent(Bloc<dynamic, dynamic> bloc, Object? event) {
+    super.onEvent(bloc, event);
+    debugPrint('${bloc.runtimeType} event: ${event.runtimeType}');
+  }
+
+  @override
   void onChange(BlocBase<dynamic> bloc, Change<dynamic> change) {
     super.onChange(bloc, change);
-    debugPrint('${bloc.runtimeType} $change');
+    debugPrint('${bloc.runtimeType} state changed');
+  }
+
+  @override
+  void onError(BlocBase<dynamic> bloc, Object error, StackTrace stackTrace) {
+    super.onError(bloc, error, stackTrace);
+    debugPrint('${bloc.runtimeType} error: ${error.runtimeType}');
   }
 }
 
@@ -305,6 +330,11 @@ void main() {
   runApp(const App());
 }
 ```
+
+`onEvent` observes events added to a bloc; cubit method calls are not events.
+`onChange` observes state changes in both blocs and cubits. `onError` observes
+errors reported to Bloc, not exceptions that an event handler catches and
+converts into a failure state.
 
 ## Testing
 
@@ -323,6 +353,157 @@ blocTest<CounterBloc, int>(
 
 See [Testing](/testing/) for more.
 
+## Run the Todos Example
+
+This small app puts the Bloc version together. It uses an in-memory repository,
+so it does not need an API key or server. Create a Flutter app and add the
+packages:
+
+```sh
+flutter create redux_migration_example
+cd redux_migration_example
+flutter pub add flutter_bloc bloc_concurrency
+```
+
+Replace the contents of `lib/main.dart` with the following code, then run
+`flutter run`. Tap **Load** to see the state and count update. The button stays
+enabled while loading so you can also try overlapping requests.
+
+<details>
+<summary>Complete lib/main.dart</summary>
+
+```dart
+import 'package:bloc_concurrency/bloc_concurrency.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+
+void main() => runApp(const TodosApp());
+
+class Todo {
+  const Todo(this.title);
+
+  final String title;
+}
+
+abstract interface class TodoRepository {
+  Future<List<Todo>> fetchTodos();
+}
+
+class DemoTodoRepository implements TodoRepository {
+  @override
+  Future<List<Todo>> fetchTodos() async {
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    return const [Todo('Read the guide'), Todo('Migrate a feature')];
+  }
+}
+
+enum TodosStatus { initial, loading, success, failure }
+
+class TodosState {
+  TodosState({this.status = TodosStatus.initial, List<Todo> todos = const []})
+    : todos = List<Todo>.unmodifiable(todos);
+
+  final TodosStatus status;
+  final List<Todo> todos;
+
+  TodosState copyWith({TodosStatus? status, List<Todo>? todos}) {
+    return TodosState(
+      status: status ?? this.status,
+      todos: todos ?? this.todos,
+    );
+  }
+}
+
+sealed class TodosEvent {}
+
+final class TodosRequested extends TodosEvent {}
+
+class TodosBloc extends Bloc<TodosEvent, TodosState> {
+  TodosBloc({required TodoRepository repository})
+    : _repository = repository,
+      super(TodosState()) {
+    on<TodosRequested>(_onRequested, transformer: restartable());
+  }
+
+  final TodoRepository _repository;
+
+  Future<void> _onRequested(
+    TodosRequested event,
+    Emitter<TodosState> emit,
+  ) async {
+    emit(state.copyWith(status: TodosStatus.loading));
+    try {
+      final todos = await _repository.fetchTodos();
+      if (emit.isDone) return;
+      emit(state.copyWith(status: TodosStatus.success, todos: todos));
+    } catch (_) {
+      if (emit.isDone) return;
+      emit(state.copyWith(status: TodosStatus.failure));
+    }
+  }
+}
+
+class TodosApp extends StatelessWidget {
+  const TodosApp({super.key, this.createRepository});
+
+  final TodoRepository Function()? createRepository;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepositoryProvider<TodoRepository>(
+      create: (_) => createRepository?.call() ?? DemoTodoRepository(),
+      child: BlocProvider(
+        create: (context) =>
+            TodosBloc(repository: context.read<TodoRepository>()),
+        child: const MaterialApp(home: TodosPage()),
+      ),
+    );
+  }
+}
+
+class TodosPage extends StatelessWidget {
+  const TodosPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const BlocSelector<TodosBloc, TodosState, int>(
+          selector: _count,
+          builder: _buildCount,
+        ),
+      ),
+      body: BlocBuilder<TodosBloc, TodosState>(
+        builder: (context, state) => switch (state.status) {
+          TodosStatus.initial => const Center(child: Text('Load your todos')),
+          TodosStatus.loading => const Center(
+            child: CircularProgressIndicator(),
+          ),
+          TodosStatus.failure => const Center(
+            child: Text('Could not load todos'),
+          ),
+          TodosStatus.success => ListView(
+            children: [
+              for (final todo in state.todos) ListTile(title: Text(todo.title)),
+            ],
+          ),
+        },
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () => context.read<TodosBloc>().add(TodosRequested()),
+        label: const Text('Load'),
+      ),
+    );
+  }
+
+  static int _count(TodosState state) => state.todos.length;
+  static Widget _buildCount(BuildContext context, int count) =>
+      Text('$count todos');
+}
+```
+
+</details>
+
 ## Migrating Gradually
 
 You do not have to move everything at once. Redux and Bloc can live in the same
@@ -335,5 +516,6 @@ app, so you can migrate one feature at a time.
    `BlocSelector`.
 4. Remove the feature's actions, reducer and thunks, and its slice of
    `AppState`.
-5. Repeat. When no `StoreConnector` is left, remove `redux`, `flutter_redux` and
-   any middleware packages from your `pubspec.yaml`.
+5. Repeat. Remove the Redux dependencies only after the app no longer reads from
+   or dispatches to the Redux store and no Redux widgets, middleware, or imports
+   remain.
