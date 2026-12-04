@@ -1,0 +1,339 @@
+---
+title: Migrating from Redux
+description:
+  A guide for moving a Flutter app from package:redux and package:flutter_redux
+  to package:bloc and package:flutter_bloc.
+---
+
+This guide is for Flutter developers who manage state with
+[`package:redux`](https://pub.dev/packages/redux) and
+[`package:flutter_redux`](https://pub.dev/packages/flutter_redux) and want to
+move some or all of an app to `package:bloc` and `package:flutter_bloc`.
+
+Both libraries are built on the same ideas: state is immutable, the UI renders
+state, and state only changes in response to something that happened. The main
+difference is how that state is organized. Redux keeps the whole app in a single
+store. Bloc splits state across many small, focused components, usually one per
+feature.
+
+## Concepts at a Glance
+
+| Redux                               | Bloc                                                                            |
+| ----------------------------------- | ------------------------------------------------------------------------------- |
+| `Store<AppState>`                   | One `Bloc` or `Cubit` per feature                                               |
+| Action                              | Event (`Bloc`) or a method call (`Cubit`)                                       |
+| Reducer                             | An `on<Event>` handler that calls `emit`, or a `Cubit` method that calls `emit` |
+| `combineReducers`                   | Several blocs, each with its own state, provided with `MultiBlocProvider`       |
+| Middleware and thunks               | Async code inside the event handler, plus a repository for data access          |
+| Logging middleware                  | `BlocObserver`                                                                  |
+| `StoreProvider`                     | `BlocProvider`                                                                  |
+| `StoreConnector` with a `converter` | `BlocBuilder`, or `BlocSelector` to rebuild on part of the state                |
+| `store.dispatch(action)`            | `context.read<MyBloc>().add(event)`                                             |
+| `store.state`                       | `bloc.state`                                                                    |
+| `store.onChange`                    | `bloc.stream`                                                                   |
+
+## A Simple Counter
+
+Start with the smallest possible example: a counter that can be incremented.
+
+### Redux
+
+State is an `int`. Actions are plain classes and the reducer is a function.
+
+```dart
+class IncrementAction {}
+
+int counterReducer(int state, dynamic action) {
+  if (action is IncrementAction) return state + 1;
+  return state;
+}
+
+final store = Store<int>(counterReducer, initialState: 0);
+```
+
+The store is provided to the widget tree with `StoreProvider` and read with
+`StoreConnector`.
+
+```dart
+StoreProvider<int>(
+  store: store,
+  child: const MaterialApp(home: CounterPage()),
+);
+
+class CounterPage extends StatelessWidget {
+  const CounterPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: StoreConnector<int, int>(
+          converter: (store) => store.state,
+          builder: (context, count) => Text('$count'),
+        ),
+      ),
+      floatingActionButton: StoreConnector<int, VoidCallback>(
+        converter: (store) => () => store.dispatch(IncrementAction()),
+        builder: (context, onPressed) {
+          return FloatingActionButton(
+            onPressed: onPressed,
+            child: const Icon(Icons.add),
+          );
+        },
+      ),
+    );
+  }
+}
+```
+
+### Bloc
+
+An action becomes an event, and the reducer becomes an event handler registered
+with `on`. The handler calls `emit` with the next state instead of returning it.
+
+```dart
+sealed class CounterEvent {}
+
+final class CounterIncrementPressed extends CounterEvent {}
+
+class CounterBloc extends Bloc<CounterEvent, int> {
+  CounterBloc() : super(0) {
+    on<CounterIncrementPressed>((event, emit) => emit(state + 1));
+  }
+}
+```
+
+The bloc is provided with `BlocProvider` and read with `BlocBuilder`. Events are
+added with `context.read`.
+
+```dart
+BlocProvider(
+  create: (_) => CounterBloc(),
+  child: const MaterialApp(home: CounterPage()),
+);
+
+class CounterPage extends StatelessWidget {
+  const CounterPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: BlocBuilder<CounterBloc, int>(
+          builder: (context, count) => Text('$count'),
+        ),
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () {
+          context.read<CounterBloc>().add(CounterIncrementPressed());
+        },
+        child: const Icon(Icons.add),
+      ),
+    );
+  }
+}
+```
+
+:::tip
+
+If you do not need events, a `Cubit` is a simpler version of the same thing. The
+state changes through a method instead of an event. Read more in
+[Bloc Concepts](/bloc-concepts/).
+
+```dart
+class CounterCubit extends Cubit<int> {
+  CounterCubit() : super(0);
+
+  void increment() => emit(state + 1);
+}
+```
+
+:::
+
+## Async Work
+
+In Redux, async work usually lives in middleware. With
+[`redux_thunk`](https://pub.dev/packages/redux_thunk), a thunk is a function
+that dispatches several actions over time.
+
+### Redux
+
+```dart
+ThunkAction<AppState> fetchTodos(TodoRepository repository) {
+  return (Store<AppState> store) async {
+    store.dispatch(TodosLoadStarted());
+    try {
+      final todos = await repository.fetchTodos();
+      store.dispatch(TodosLoadSucceeded(todos));
+    } catch (_) {
+      store.dispatch(TodosLoadFailed());
+    }
+  };
+}
+```
+
+### Bloc
+
+An event handler can be `async` and can call `emit` as many times as it needs
+to. There is no middleware to configure. Pass the repository into the bloc
+through its constructor.
+
+```dart
+enum TodosStatus { initial, loading, success, failure }
+
+class TodosState {
+  const TodosState({
+    this.status = TodosStatus.initial,
+    this.todos = const [],
+  });
+
+  final TodosStatus status;
+  final List<Todo> todos;
+
+  TodosState copyWith({TodosStatus? status, List<Todo>? todos}) {
+    return TodosState(
+      status: status ?? this.status,
+      todos: todos ?? this.todos,
+    );
+  }
+}
+
+sealed class TodosEvent {}
+
+final class TodosRequested extends TodosEvent {}
+
+class TodosBloc extends Bloc<TodosEvent, TodosState> {
+  TodosBloc({required TodoRepository repository})
+    : _repository = repository,
+      super(const TodosState()) {
+    on<TodosRequested>(_onRequested);
+  }
+
+  final TodoRepository _repository;
+
+  Future<void> _onRequested(
+    TodosRequested event,
+    Emitter<TodosState> emit,
+  ) async {
+    emit(state.copyWith(status: TodosStatus.loading));
+    try {
+      final todos = await _repository.fetchTodos();
+      emit(state.copyWith(status: TodosStatus.success, todos: todos));
+    } catch (_) {
+      emit(state.copyWith(status: TodosStatus.failure));
+    }
+  }
+}
+```
+
+See [Modeling State](/modeling-state/) for other ways to represent loading,
+success and failure.
+
+By default, a bloc handles events of the same type concurrently. If you relied
+on a middleware to drop, debounce or queue actions, use an event transformer
+from [`package:bloc_concurrency`](https://pub.dev/packages/bloc_concurrency)
+such as `restartable()` or `sequential()`.
+
+```dart
+on<TodosRequested>(_onRequested, transformer: restartable());
+```
+
+## Splitting a Single Store into Blocs
+
+Redux has one `AppState` and a root reducer built with `combineReducers`. In
+Bloc, each feature owns its state. A typical split looks like this:
+
+```dart
+// Redux
+class AppState {
+  const AppState({required this.todos, required this.settings});
+
+  final TodosState todos;
+  final SettingsState settings;
+}
+```
+
+```dart
+// Bloc: no AppState. Each feature has its own bloc or cubit.
+MultiBlocProvider(
+  providers: [
+    BlocProvider(create: (context) => TodosBloc(
+      repository: context.read<TodoRepository>(),
+    )),
+    BlocProvider(create: (_) => SettingsCubit()),
+  ],
+  child: const App(),
+);
+```
+
+If two features need the same data, move that data into a repository and let
+both blocs use it. See [Architecture](/architecture/) for how the layers fit
+together.
+
+## Selecting Part of the State
+
+A `StoreConnector` rebuilds when its converted value changes, and you can pass
+`distinct: true` to skip rebuilds when the view model is equal. The Bloc
+equivalent is `BlocSelector`, which rebuilds only when the selected value
+changes.
+
+```dart
+BlocSelector<TodosBloc, TodosState, int>(
+  selector: (state) => state.todos.length,
+  builder: (context, count) => Text('$count todos'),
+);
+```
+
+## Middleware
+
+Middleware that logs every action has a direct equivalent. Extend `BlocObserver`
+to observe every event, state change and error across all blocs in the app.
+
+```dart
+class AppBlocObserver extends BlocObserver {
+  const AppBlocObserver();
+
+  @override
+  void onChange(BlocBase<dynamic> bloc, Change<dynamic> change) {
+    super.onChange(bloc, change);
+    debugPrint('${bloc.runtimeType} $change');
+  }
+}
+
+void main() {
+  Bloc.observer = const AppBlocObserver();
+  runApp(const App());
+}
+```
+
+## Testing
+
+A reducer is a pure function, so it is tested by calling it. A bloc is tested
+with [`package:bloc_test`](https://pub.dev/packages/bloc_test), which checks the
+states a bloc emits for a given event.
+
+```dart
+blocTest<CounterBloc, int>(
+  'emits [1] when CounterIncrementPressed is added',
+  build: CounterBloc.new,
+  act: (bloc) => bloc.add(CounterIncrementPressed()),
+  expect: () => [1],
+);
+```
+
+See [Testing](/testing/) for more.
+
+## Migrating Gradually
+
+You do not have to move everything at once. Redux and Bloc can live in the same
+app, so you can migrate one feature at a time.
+
+1. Pick one feature that is mostly self-contained.
+2. Create a bloc or cubit for it and provide it with `BlocProvider`, next to the
+   existing `StoreProvider`.
+3. Move the feature's widgets from `StoreConnector` to `BlocBuilder` and
+   `BlocSelector`.
+4. Remove the feature's actions, reducer and thunks, and its slice of
+   `AppState`.
+5. Repeat. When no `StoreConnector` is left, remove `redux`, `flutter_redux` and
+   any middleware packages from your `pubspec.yaml`.
